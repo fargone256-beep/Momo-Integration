@@ -1,0 +1,27 @@
+# Virtual envs
+venv/
+.venv/
+env/
+
+# Django DB
+db.sqlite3
+
+# Secrets
+.env
+
+# Python cache / compiled
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Static & media (if you generate them later)
+static/
+staticfiles/
+media/
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
