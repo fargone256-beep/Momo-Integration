@@ -1,8 +1,9 @@
 from rest_framework import serializers
-from .models import MomoPayment
+from .models import Payment
 
-class MomoPaymentSerializer(serializers.ModelSerializer):
+
+class PaymentSerializer(serializers.ModelSerializer):
     class Meta:
-        model = MomoPayment
-        fields = ['id', 'phone_number', 'amount']
+        model = Payment
+        fields = ['id', 'email', 'amount']
         read_only_fields = ['id']

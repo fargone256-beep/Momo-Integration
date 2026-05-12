@@ -4,100 +4,109 @@ from rest_framework import status
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
 
-from .models import MomoPayment
-from .serializers import MomoPaymentSerializer
-from .client import request_to_pay, get_payment_status
+from .models import Payment
+from .serializers import PaymentSerializer
+from .client import initialize_transaction, verify_transaction, validate_webhook_signature
 
-"""Initialize the payment"""
 
-class CreateMomoPaymentView(APIView):
+class InitializePaymentView(APIView):
+    """
+    Initialize a Paystack payment.
+    Accepts: email, amount
+    Returns: authorization_url for the customer to complete payment.
+    """
+
     def post(self, request):
-        serializer = MomoPaymentSerializer(data=request.data)
+        serializer = PaymentSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         payment = serializer.save(status='PENDING')
 
         try:
-            reference_id = request_to_pay(
+            paystack_data = initialize_transaction(
                 amount=payment.amount,
-                phone_number=payment.phone_number,
-                external_id=payment.id,
-                payer_message="Payment for order",
-                payee_note="Thank You",
+                email=payment.email,
             )
         except Exception as e:
             payment.status = 'FAILED'
             payment.save()
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
-        payment.external_id = reference_id
+        payment.reference = paystack_data.get("reference")
+        payment.paystack_access_code = paystack_data.get("access_code")
+        payment.authorization_url = paystack_data.get("authorization_url")
         payment.save()
 
         return Response(
             {
                 "payment_id": str(payment.id),
-                "reference_id": reference_id,
+                "reference": payment.reference,
+                "authorization_url": payment.authorization_url,
                 "status": payment.status,
-                "message": "Payment initiated. Approve the MoMo prompt on your phone.",
+                "message": "Payment initialized. Redirect the customer to the authorization URL.",
             },
             status=status.HTTP_201_CREATED,
         )
 
 
-class MomoPaymentStatusView(APIView):
-    def get(self, request, pk):
-        try:
-            payment = MomoPayment.objects.get(pk=pk)
-        except MomoPayment.DoesNotExist:
-            return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+class VerifyPaymentView(APIView):
+    """
+    Verify a Paystack payment by its reference.
+    """
 
-        if not payment.external_id:
-            return Response(
-                {
-                    "payment_status": payment.status,
-                    "message": "No external ID yet",
-                }
-            )
+    def get(self, request, reference):
+        try:
+            payment = Payment.objects.get(reference=reference)
+        except Payment.DoesNotExist:
+            return Response({"error": "Payment not found"}, status=status.HTTP_404_NOT_FOUND)
 
         try:
-            status_data = get_payment_status(payment.external_id)
+            paystack_data = verify_transaction(reference)
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
-        momo_status = status_data.get("status")
-        if momo_status == "SUCCESSFUL":
+        paystack_status = paystack_data.get("status")
+        if paystack_status == "success":
             payment.status = "SUCCESS"
-        elif momo_status == "FAILED":
+        elif paystack_status in ("failed", "abandoned"):
             payment.status = "FAILED"
         payment.save()
 
         return Response(
             {
+                "payment_id": str(payment.id),
                 "payment_status": payment.status,
-                "momo_status": momo_status,
-                "raw": status_data,
+                "paystack_status": paystack_status,
+                "raw": paystack_data,
             }
         )
 
 
 @method_decorator(csrf_exempt, name='dispatch')
-class MtnCallbackView(APIView):
+class PaystackWebhookView(APIView):
+    """
+    Webhook endpoint for Paystack event notifications.
+    Paystack sends POST requests here when payment events occur.
+    """
+
     def post(self, request, *args, **kwargs):
-        external_id = request.data.get("referenceId") or request.data.get("externalId")
-        momo_status = request.data.get("status")
+        # Verify the webhook signature
+        signature = request.META.get("HTTP_X_PAYSTACK_SIGNATURE", "")
+        if not validate_webhook_signature(request.body, signature):
+            return Response({"error": "Invalid signature"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if external_id:
-            try:
-                payment = MomoPayment.objects.get(external_id=external_id)
-            except MomoPayment.DoesNotExist:
-                payment = None
+        event = request.data.get("event")
+        data = request.data.get("data", {})
 
-            if payment:
-                if momo_status == "SUCCESSFUL":
+        if event == "charge.success":
+            reference = data.get("reference")
+            if reference:
+                try:
+                    payment = Payment.objects.get(reference=reference)
                     payment.status = "SUCCESS"
-                elif momo_status == "FAILED":
-                    payment.status = "FAILED"
-                payment.save()
+                    payment.save()
+                except Payment.DoesNotExist:
+                    pass
 
-        return Response({"detail": "OK"})
+        return Response({"detail": "OK"}, status=status.HTTP_200_OK)

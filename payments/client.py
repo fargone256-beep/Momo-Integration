@@ -1,70 +1,81 @@
 # payments/client.py
-import uuid
+import hmac
+import hashlib
 import requests
 from django.conf import settings
 
-BASE_URL = "https://sandbox.momodeveloper.mtn.com"
+BASE_URL = "https://api.paystack.co"
 
 
-def get_access_token():
+def _get_headers():
     """
-    Uses API User ID + API Key + subscription key to get an access token.
+    Returns the standard Paystack authorization headers.
     """
-    url = f"{BASE_URL}/collection/token/"
-    headers = {
-        "Ocp-Apim-Subscription-Key": settings.MTN_MOMO_SUBSCRIPTION_KEY,
-    }
-    auth = (settings.MTN_MOMO_API_USER_ID, settings.MTN_MOMO_API_KEY)
-
-    response = requests.post(url, headers=headers, auth=auth)
-    response.raise_for_status()
-    data = response.json()
-    return data["access_token"]
-
-
-def request_to_pay(amount, phone_number, external_id, payer_message="", payee_note=""):
-    """
-    Sends a 'request to pay' to MoMo (this triggers the prompt).
-    """
-    token = get_access_token()
-    reference_id = str(uuid.uuid4())
-
-    url = f"{BASE_URL}/collection/v1_0/requesttopay"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "X-Reference-Id": reference_id,
-        "X-Target-Environment": settings.MTN_MOMO_TARGET_ENVIRONMENT,
-        "Ocp-Apim-Subscription-Key": settings.MTN_MOMO_SUBSCRIPTION_KEY,
+    return {
+        "Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}",
         "Content-Type": "application/json",
     }
+
+
+def initialize_transaction(amount, email, reference=None, callback_url=None):
+    """
+    Initialize a Paystack transaction.
+    Amount should be in the major currency unit (e.g. Naira).
+    It will be converted to the minor unit (kobo) automatically.
+    Returns the full Paystack response data including authorization_url.
+    """
+    url = f"{BASE_URL}/transaction/initialize"
+
+    # Paystack expects amount in kobo (minor unit)
+    amount_in_kobo = int(amount * 100)
+
     payload = {
-        "amount": str(amount),
-        "currency": "EUR",  # MTN sandbox default currency; live might be different
-        "externalId": str(external_id),
-        "payer": {
-            "partyIdType": "MSISDN",
-            "partyId": phone_number,
-        },
-        "payerMessage": payer_message or "Payment for order",
-        "payeeNote": payee_note or "Thank you",
+        "email": email,
+        "amount": str(amount_in_kobo),
     }
 
-    response = requests.post(url, headers=headers, json=payload)
+    if reference:
+        payload["reference"] = reference
+
+    if callback_url:
+        payload["callback_url"] = callback_url
+
+    response = requests.post(url, headers=_get_headers(), json=payload)
     response.raise_for_status()
-    return reference_id
+    data = response.json()
+
+    if not data.get("status"):
+        raise Exception(data.get("message", "Failed to initialize transaction"))
+
+    return data["data"]
 
 
-def get_payment_status(reference_id):
+def verify_transaction(reference):
     """
-    Check the status of a requestToPay using the reference ID.
+    Verify a Paystack transaction by its reference.
+    Returns the full transaction data from Paystack.
     """
-    token = get_access_token()
-    url = f"{BASE_URL}/collection/v1_0/requesttopay/{reference_id}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "X-Target-Environment": settings.MTN_MOMO_TARGET_ENVIRONMENT,
-        "Ocp-Apim-Subscription-Key": settings.MTN_MOMO_SUBSCRIPTION_KEY,
-    }
-    response = requests.get(url, headers=headers)
+    url = f"{BASE_URL}/transaction/verify/{reference}"
+
+    response = requests.get(url, headers=_get_headers())
     response.raise_for_status()
-    return response.json()
+    data = response.json()
+
+    if not data.get("status"):
+        raise Exception(data.get("message", "Failed to verify transaction"))
+
+    return data["data"]
+
+
+def validate_webhook_signature(payload_body: bytes, signature: str) -> bool:
+    """
+    Validate that a webhook request actually came from Paystack
+    by comparing the x-paystack-signature header against an HMAC
+    hash of the request body using your secret key.
+    """
+    expected = hmac.new(
+        settings.PAYSTACK_SECRET_KEY.encode("utf-8"),
+        payload_body,
+        hashlib.sha512,
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature)
